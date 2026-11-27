@@ -47,8 +47,11 @@ has to fit that many times. Because of this, `--numa mirror` implies `--no-mmap`
 - **Requirements:** Linux, more than one NUMA node, and enough RAM to hold the model N times.
   For best results, disable kernel auto-balancing:
   `echo 0 | sudo tee /proc/sys/kernel/numa_balancing`.
-- **Thread count:** token generation is memory-bandwidth bound and may peak *below* the full
-  physical-core count; it can be worth sweeping `-t` to find the sweet spot for your machine.
+- **Thread count:** workers are pinned per node automatically (one per physical core first,
+  SMT siblings only beyond that), so `-t` equal to the total physical core count is the natural
+  starting point; token generation is memory-bandwidth bound and may peak slightly below it, so
+  it can be worth sweeping `-t` to find the sweet spot for your machine. Keep `-tb` equal to `-t`
+  so prompt processing uses the same per-node pinning layout.
 
 See [`examples/main/README.md`](examples/main/README.md) for the full list of `--numa` modes.
 

@@ -578,12 +578,112 @@ static std::vector<int32_t> cpu_affinity_filter(const std::vector<int32_t> & cpu
     return result;
 }
 
+// Parse a sysfs cpulist ("0-15,96-111") into logical CPU ids
+static bool cpu_parse_cpulist(const std::string & path, std::vector<int32_t> & cpus) {
+    std::ifstream f(path);
+    std::string line;
+    if (!std::getline(f, line)) {
+        return false;
+    }
+    size_t pos = 0;
+    while (pos < line.size()) {
+        size_t comma = line.find(',', pos);
+        std::string item = line.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+        if (!item.empty()) {
+            size_t dash = item.find('-');
+            try {
+                if (dash == std::string::npos) {
+                    cpus.push_back(std::stoi(item));
+                } else {
+                    const int lo = std::stoi(item.substr(0, dash));
+                    const int hi = std::stoi(item.substr(dash + 1));
+                    for (int c = lo; c <= hi; ++c) {
+                        cpus.push_back(c);
+                    }
+                }
+            } catch (const std::exception &) {
+                return false;
+            }
+        }
+        if (comma == std::string::npos) {
+            break;
+        }
+        pos = comma + 1;
+    }
+    return !cpus.empty();
+}
+
+std::vector<int32_t> cpu_affinity_mirror(int n_threads) {
+    std::vector<int32_t> result;
+    if (n_threads < 1) {
+        return result;
+    }
+
+    // enumerate NUMA nodes exactly like ggml_numa_init(): node0, node1, ... contiguous indices
+    std::vector<std::vector<int32_t>> node_cpus;
+    for (int node = 0; node < 64; ++node) {
+        std::vector<int32_t> cpus;
+        if (!cpu_parse_cpulist("/sys/devices/system/node/node" + std::to_string(node) + "/cpulist", cpus)) {
+            break;
+        }
+        node_cpus.push_back(std::move(cpus));
+    }
+    const int n_nodes = (int) node_cpus.size();
+    if (n_nodes < 2) {
+        return result; // not a NUMA system (or unreadable): leave placement to the kernel
+    }
+
+    // respect the process affinity (taskset/cgroup): do not plan onto CPUs we may not run on
+    cpu_set_t affinity;
+    const bool have_affinity = pthread_getaffinity_np(pthread_self(), sizeof(affinity), &affinity) == 0;
+
+    // per node: one primary CPU per physical core first, SMT siblings only afterwards
+    std::vector<std::vector<int32_t>> primaries(n_nodes), siblings(n_nodes);
+    for (int node = 0; node < n_nodes; ++node) {
+        std::unordered_set<std::string> seen;
+        for (const int32_t cpu : node_cpus[node]) {
+            if (have_affinity && (cpu < 0 || cpu >= CPU_SETSIZE || !CPU_ISSET(cpu, &affinity))) {
+                continue;
+            }
+            const std::string key = cpu_physical_core_key(cpu);
+            if (key.empty() || seen.insert(key).second) {
+                primaries[node].push_back(cpu); // first use of this core (or topology unreadable: treat as full core)
+            } else {
+                siblings[node].push_back(cpu);
+            }
+        }
+        if (primaries[node].empty()) {
+            return result; // a node has no usable CPU: ggml would still map worker blocks onto it
+        }
+    }
+
+    // thread-slot blocks must match ggml_numa_node_for_thread(): node of thread ith is
+    // (ith * n_nodes) / n_threads, i.e. node k owns slots [ceil(k*n_threads/n_nodes), ...)
+    result.resize(n_threads);
+    for (int node = 0; node < n_nodes; ++node) {
+        const int start = (int) (((int64_t) node     * n_threads + n_nodes - 1) / n_nodes);
+        const int end   = (int) (((int64_t) (node+1) * n_threads + n_nodes - 1) / n_nodes);
+        for (int j = start; j < end; ++j) {
+            const int rel = j - start;
+            if (rel < (int) primaries[node].size()) {
+                result[j] = primaries[node][rel];
+            } else if (!siblings[node].empty()) {
+                result[j] = siblings[node][(rel - (int) primaries[node].size()) % siblings[node].size()];
+            } else {
+                result[j] = primaries[node][rel % primaries[node].size()]; // oversubscribe the core
+            }
+        }
+    }
+    return result;
+}
+
 #else
 std::vector<int32_t> cpu_get_math_cpus()       { return {}; }
 std::vector<int32_t> cpu_get_efficiency_cpus() { return {}; }
 static std::vector<int32_t> cpu_affinity_auto_cpus()       { return {}; }
 static std::vector<int32_t> cpu_affinity_auto_cpus_draft() { return {}; }
 static std::vector<int32_t> cpu_affinity_filter(const std::vector<int32_t> & cpus) { return cpus; }
+std::vector<int32_t> cpu_affinity_mirror(int n_threads) { (void)n_threads; return {}; }
 #endif // __x86_64__ && __linux__
 
 /**
@@ -1048,6 +1148,30 @@ bool gpt_params_parse(int argc, char ** argv, gpt_params & params) {
 
     // resolve the CPU affinity once, so the list stays alive until the context is created
     params.cpu_affinity = cpu_affinity_resolve(params.cpu_affinity, params.cpu_affinity_auto);
+
+    if (params.numa == GGML_NUMA_STRATEGY_MIRROR) {
+        if (!params.cpu_affinity_configured) {
+            // mirror hands worker ith the node-local copy of the weights for
+            // ggml_numa_node_for_thread(ith, n_threads); pin each worker to a CPU of that node
+            // (physical cores first) so the pointer choice and the placement always agree
+            const int32_t nth = params.n_threads > 0 ? params.n_threads : cpu_get_num_math();
+            params.cpu_affinity = cpu_affinity_mirror(nth);
+            if (!params.cpu_affinity.empty()) {
+                fprintf(stderr, "%s: --numa mirror: pinned %d workers to NUMA-node-local CPUs (physical cores first)\n",
+                        __func__, nth);
+            }
+        } else {
+            fprintf(stderr, "warning: --numa mirror with an explicit --cpu-affinity: the CPU list must follow "
+                    "mirror's contiguous per-node thread blocks, otherwise workers will read the weight copies "
+                    "of the wrong NUMA node\n");
+        }
+        if (!params.cpu_affinity.empty() && params.n_threads > 0 && params.n_threads_batch > 0 &&
+                params.n_threads_batch != params.n_threads) {
+            fprintf(stderr, "warning: --numa mirror: per-node pinning was built for -t %d; with -tb %d, prompt "
+                    "processing threads may land on the wrong NUMA node (consider -t == -tb)\n",
+                    params.n_threads, params.n_threads_batch);
+        }
+    }
 
     return true;
 }

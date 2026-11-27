@@ -92,6 +92,11 @@ std::vector<int32_t> cpu_affinity_resolve(const std::vector<int32_t> & cpus, boo
 // explicit affinity, else auto-detected E-cores
 std::vector<int32_t> cpu_affinity_resolve_draft(const std::vector<int32_t> & cpus, bool auto_detect);
 
+// CPU pinning list for --numa mirror: assigns thread slots to NUMA nodes in the same contiguous
+// blocks as ggml_numa_node_for_thread(), physical core first within each node (SMT siblings only
+// after every core of the node has one thread). Returns empty when the topology is unavailable.
+std::vector<int32_t> cpu_affinity_mirror(int n_threads);
+
 bool cpu_affinity_parse_mask (const std::string & value, std::vector<int32_t> & cpus);
 bool cpu_affinity_parse_range(const std::string & value, std::vector<int32_t> & cpus);
 
