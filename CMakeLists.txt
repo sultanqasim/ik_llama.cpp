@@ -79,6 +79,17 @@ option(LLAMA_SANITIZE_UNDEFINED "llama: enable undefined sanitizer" OFF)
 option(LLAMA_BUILD_TESTS    "llama: build tests"          ${LLAMA_STANDALONE})
 option(LLAMA_BUILD_EXAMPLES "llama: build examples"       ${LLAMA_STANDALONE})
 option(LLAMA_BUILD_SERVER   "llama: build server example" ${LLAMA_STANDALONE})
+option(LLAMA_BUILD_UI        "llama: build Llama Chat, the embedded chat app, for server"  OFF)
+option(LLAMA_USE_PREBUILT_UI "llama: use prebuilt UI from HF Bucket when available"        ON)
+
+# ik_llama: the ui/ tree is a copy of the llama.cpp UI at release v1.1.0 (build b12774).
+# The prebuilt UI assets are published by the llama.cpp CI to the ggml-org/llama-ui HF
+# bucket as b<commit-count>. Our own LLAMA_BUILD_NUMBER counts ik_llama.cpp commits and is
+# unrelated, so pin the bucket version to the release we copied from to keep the downloaded
+# assets matching the copied sources. Override via the HF_UI_VERSION env var (e.g. latest).
+if (NOT DEFINED ENV{HF_UI_VERSION} AND NOT DEFINED ENV{HF_WEBUI_VERSION})
+    set(ENV{HF_UI_VERSION} "b12774")
+endif()
 
 # 3rd party libs
 option(LLAMA_CURL "llama: use libcurl to download model from an URL" OFF)
