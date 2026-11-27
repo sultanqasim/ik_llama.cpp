@@ -348,39 +348,9 @@ services:
 
 ## Web UI
 
-The project includes a web-based user interface that enables interaction with the model through the `/chat/completions` endpoint.
-
-The web UI is developed using:
-- `vue` framework for frontend development
-- `tailwindcss` and `daisyui` for styling
-- `vite` for build tooling
-
-A pre-built version is available as a single HTML file under `/public` directory.
-
-To build or to run the dev server (with hot reload):
-
-```sh
-# make sure you have nodejs installed
-cd examples/server/webui
-npm i
-
-# to run the dev server
-npm run dev
-
-# to build the public/index.html
-npm run build
-```
-
-NOTE: if you are using the vite dev server, you can change the API base URL to llama.cpp. To do that, run this code snippet in browser's console:
-
-```js
-localStorage.setItem('base', 'http://localhost:8080')
-```
-
-### llama.cpp web UI (`--webui llamacpp`)
-
-In addition to the built-in web UI above, the server can serve the `llama.cpp` web UI
-(Llama Chat), served at `/` when running with `--webui llamacpp`.
+The server serves the `llama.cpp` web UI (Llama Chat) at `/` by default
+(`--webui auto`, the default, is the same as `--webui llamacpp`). Disable it with
+`--webui none`.
 
 The UI sources are a copy of the `ui/` directory from the upstream `llama.cpp` repository
 (release `v1.1.0`) and live at the root of this repository in [`/ui`](/ui). Assets are
@@ -402,6 +372,14 @@ embedded into `llama-server` at build time:
 
 If neither prebuilt assets nor a build is available, the server is built without the
 embedded UI (use `--webui none` or `--path` in that case).
+
+With `--path PATH`, static files from `PATH` are served at `/` instead of the embedded UI
+(for example the alternative frontends under `examples/server/public_mikupad` or
+`examples/server/public_simplechat`).
+
+For agent features in the UI (browser-side tools, MCP servers, the Tools settings), run
+the server with `--ui-agent` (client-side only) or `--ui-mcp-proxy` (adds the server's
+CORS proxy for MCP servers that the browser cannot reach directly).
 
 ## Quick Start
 
@@ -1240,28 +1218,34 @@ Apart from error types supported by OAI, we also have custom types that are spec
 
 ### Extending or building alternative Web Front End
 
-You can extend the front end by running the server binary with `--path` set to `./your-directory` and importing `/completion.js` to get access to the llamaComplete() method.
-
-Read the documentation in `/completion.js` to see convenient ways to access llama.
+The default front end is the `llama.cpp` web UI (Llama Chat), described in [Web UI](#web-ui).
+To serve your own front end instead, run the server with `--path` set to `./your-directory`;
+its files are then served at `/` in place of the embedded UI. Your front end talks to the
+HTTP API directly (for example `POST /completion` or `POST /v1/chat/completions`).
 
 A simple example is below:
 
 ```html
 <html>
   <body>
-    <pre>
+    <pre id="out"></pre>
       <script type="module">
-        import { llama } from '/completion.js'
-
-        const prompt = `### Instruction:
+        const res = await fetch('/completion', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            prompt: `### Instruction:
 Write dad jokes, each one paragraph.
 You can use html formatting if needed.
 
-### Response:`
+### Response:`,
+            n_predict: 200,
+            stream: false,
+          }),
+        })
 
-        for await (const chunk of llama(prompt)) {
-          document.write(chunk.data.content)
-        }
+        const { content } = await res.json()
+        document.getElementById('out').textContent = content
       </script>
     </pre>
   </body>

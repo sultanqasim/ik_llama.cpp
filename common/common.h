@@ -144,7 +144,7 @@ enum common_reasoning_format {
 
 enum common_webui {
     COMMON_WEBUI_NONE,
-    COMMON_WEBUI_AUTO,
+    COMMON_WEBUI_AUTO,     // default: same as COMMON_WEBUI_LLAMACPP
     COMMON_WEBUI_LLAMACPP,
 };
 

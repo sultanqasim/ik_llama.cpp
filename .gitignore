@@ -95,9 +95,6 @@ lcov-report/
 !/examples/sycl/*.bat
 !/examples/sycl/*.sh
 
-# Server Web UI temporary files
-/examples/server/webui/node_modules
-
 # Python
 
 /.venv
