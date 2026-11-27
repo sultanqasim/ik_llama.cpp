@@ -2299,7 +2299,17 @@ int main(int argc, char ** argv) {
     std::vector<cmd_params_instance> params_instances = get_cmd_params_instances(params);
 
     for (auto & inst : params_instances) {
-        inst.cpu_affinity = params.cpu_affinity;
+        if (params.numa == GGML_NUMA_STRATEGY_MIRROR && params.cpu_affinity.empty()) {
+            // pin each worker to a CPU of the NUMA node whose weight copies it reads
+            // (physical cores first); built per instance since the list depends on -t
+            inst.cpu_affinity = cpu_affinity_mirror(inst.n_threads.first);
+            if (!inst.cpu_affinity.empty() && inst.n_threads.second != inst.n_threads.first) {
+                fprintf(stderr, "warning: --numa mirror: pinning built for -t %d, -tb %d may land batch threads on the wrong node\n",
+                        inst.n_threads.first, inst.n_threads.second);
+            }
+        } else {
+            inst.cpu_affinity = params.cpu_affinity;
+        }
         inst.extra = &params.extra;
         inst.extra_args = params.extra_args;
     }
