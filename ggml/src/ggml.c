@@ -5689,7 +5689,21 @@ void ggml_numa_tensor_resync(struct ggml_tensor * tensor) {
 // NUMA mirror (KV cache): after a cpy/dup has written node 0's copy of a mirrored KV tensor view,
 // replicate the freshly written rows to every other node's copy, so each node's attention reads
 // valid node-local K/V. No-op for any tensor that isn't a mirrored KV destination.
-static void ggml_numa_replicate_kv_write(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
+//
+// If the caller can describe the private per-thread write partition of this dup/cpy (see
+// ggml_dup_write_partition), each thread fans out exactly the bytes it wrote and no barrier is
+// needed: the per-node barrier in ggml_graph_compute_thread orders the replication before any
+// later op reads the node copies. Without a known partition we fall back to the original
+// barrier + round-robin scan over the full destination.
+enum ggml_numa_wr_mode {
+    GGML_NUMA_WR_UNKNOWN = 0, // partition unknown: barrier + full-range replication (always correct)
+    GGML_NUMA_WR_BYTES,       // thread-writable contiguous byte range [first, last) of a contiguous dst
+    GGML_NUMA_WR_ROWS,        // thread-private flat dst rows [first, last)
+    GGML_NUMA_WR_DIM1,        // thread-private dst dim-1 rows [first, last) for every (i2, i3)
+};
+
+static void ggml_numa_replicate_kv_write(const struct ggml_compute_params * params, struct ggml_tensor * dst,
+        int mode, int64_t first, int64_t last) {
     // walk the view chain to find the mirrored base tensor (the k_l / v_l cache tensor)
     const struct ggml_tensor * t = dst;
     struct ggml_numa_mirror * m = NULL;
@@ -5704,15 +5718,78 @@ static void ggml_numa_replicate_kv_write(const struct ggml_compute_params * para
     if (nodes < 2) {
         return;
     }
-    // make sure node 0's copy is fully written before we read it to replicate
+    const char * base0 = (const char *) m->data[0]; // node 0 aliases the root tensor's data
+    if (!base0) {
+        return;
+    }
+
+    const size_t  run   = ggml_row_size(dst->type, dst->ne[0]); // contiguous bytes per dim-0 row
+    const int64_t n1    = dst->ne[1], n2 = dst->ne[2], n3 = dst->ne[3];
+
+    // replicate one full row owned entirely by this thread: no synchronization needed
+    if (mode == GGML_NUMA_WR_BYTES) {
+        if (last <= first) {
+            return;
+        }
+        const size_t off = (size_t) ((const char *) dst->data - base0) + (size_t) first;
+        const size_t len = (size_t) (last - first);
+        for (int n = 1; n < nodes; ++n) {
+            if (m->data[n]) {
+                memcpy((char *) m->data[n] + off, (const char *) dst->data + first, len);
+            }
+        }
+        return;
+    }
+    if (mode == GGML_NUMA_WR_ROWS || mode == GGML_NUMA_WR_DIM1) {
+        int64_t r_lo, r_hi;
+        if (mode == GGML_NUMA_WR_ROWS) {
+            r_lo = first; r_hi = last;
+        } else {
+            // dim-1 range [first, last) for every (i2, i3): expand to the (i1, i2, i3) row loop below
+            r_lo = 0; r_hi = 0; // unused in DIM1
+        }
+        const char * dst_base = (const char *) dst->data;
+        if (mode == GGML_NUMA_WR_ROWS) {
+            if (n1 <= 0 || n2 <= 0 || n3 <= 0) {
+                return;
+            }
+            for (int64_t r = r_lo; r < r_hi; ++r) {
+                const int64_t i1 = r % n1;
+                const int64_t i2 = (r / n1) % n2;
+                const int64_t i3 = r / (n1*n2);
+                const char * row0 = dst_base + i1*dst->nb[1] + i2*dst->nb[2] + i3*dst->nb[3];
+                const size_t off = (size_t) (row0 - base0);
+                for (int n = 1; n < nodes; ++n) {
+                    if (m->data[n]) {
+                        memcpy((char *) m->data[n] + off, row0, run);
+                    }
+                }
+            }
+        } else {
+            for (int64_t i3 = 0; i3 < n3; ++i3) {
+                for (int64_t i2 = 0; i2 < n2; ++i2) {
+                    for (int64_t i1 = first; i1 < last; ++i1) {
+                        const char * row0 = dst_base + i1*dst->nb[1] + i2*dst->nb[2] + i3*dst->nb[3];
+                        const size_t off = (size_t) (row0 - base0);
+                        for (int n = 1; n < nodes; ++n) {
+                            if (m->data[n]) {
+                                memcpy((char *) m->data[n] + off, row0, run);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // Fallback: this thread cannot prove which bytes it wrote alone, so synchronize and let the
+    // team replicate the entire destination round-robin (original behavior).
     ggml_barrier(params->shared);
 
     const int     ith   = params->ith;
     const int     nth   = params->nth;
-    const size_t  run   = ggml_row_size(dst->type, dst->ne[0]); // contiguous bytes per dim-0 row
-    const int64_t n1    = dst->ne[1], n2 = dst->ne[2], n3 = dst->ne[3];
     const int64_t nrows = n1*n2*n3;
-    const char *  base0 = (const char *) m->data[0]; // node 0 aliases the root tensor's data
     for (int64_t r = ith; r < nrows; r += nth) {
         const int64_t i1 = r % n1;
         const int64_t i2 = (r / n1) % n2;
@@ -5723,6 +5800,102 @@ static void ggml_numa_replicate_kv_write(const struct ggml_compute_params * para
             memcpy((char *) m->data[n] + off, row0, run);
         }
     }
+}
+
+// Decide, without any inter-thread communication and without running the op, which byte subset
+// of dst THIS thread will write, mirroring exactly how the variant chosen by
+// ggml_compute_forward_dup partitions its work. All threads evaluate this on identical inputs
+// (tensor shapes/strides, ith, nth), so either everybody takes the barrier-free fast path or
+// everybody falls back — mixing the two within one op would deadlock on the fallback barrier.
+// Returns false when the partition cannot be tracked (then the barrier fallback runs).
+static bool ggml_dup_write_partition(const struct ggml_tensor * dst, int ith, int nth,
+        int * mode, int64_t * first, int64_t * last) {
+    const struct ggml_tensor * src0 = dst->src[0];
+
+    // partition rules for same-type copies (ggml_compute_forward_dup_bytes)
+    const size_t ts = ggml_type_size(src0->type);
+    #define GGML_NUMA_WP_SAME_TYPE()                                                              \
+        do {                                                                                      \
+            if (ggml_is_contiguous(src0) && ggml_is_contiguous(dst) && src0->nb[0] == ts) {       \
+                *mode = GGML_NUMA_WR_BYTES;                                                       \
+                const size_t nb = ggml_nbytes(dst);                                               \
+                const size_t dr = (nb + nth - 1)/nth;                                             \
+                *first = (int64_t)((size_t)ith * dr);                                             \
+                *last  = (int64_t)MIN(*first + (int64_t)dr, (int64_t)nb);                         \
+                return true;                                                                      \
+            }                                                                                     \
+            if (src0->op == GGML_OP_TRANSPOSE && src0->ne[2]*src0->ne[3] >= nth/2 &&              \
+                    src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&                  \
+                    (size_t)src0->ne[0]*src0->ne[1]*ggml_element_size(src0) == src0->nb[2] &&     \
+                    (size_t)src0->ne[0]*src0->ne[1]*src0->ne[2]*ggml_element_size(src0) == src0->nb[3]) { \
+                return false; /* (i2, i3) block round-robin: untrackable */                       \
+            }                                                                                     \
+            if (ggml_are_same_shape(src0, dst) && src0->nb[0] == ts && dst->nb[0] == ts) {        \
+                *mode = GGML_NUMA_WR_DIM1;                                                        \
+                const int64_t nr = src0->ne[1];                                                   \
+                const int64_t dr = (nr + nth - 1)/nth;                                            \
+                *first = (int64_t)ith * dr;                                                       \
+                *last  = MIN(*first + dr, nr);                                                    \
+                return true;                                                                      \
+            }                                                                                     \
+            if (ggml_is_contiguous(dst) && src0->nb[0] == ts && src0->ne[0] == dst->ne[0]) {      \
+                *mode = GGML_NUMA_WR_ROWS;                                                        \
+                const int64_t nrows = src0->ne[1]*src0->ne[2]*src0->ne[3];                        \
+                const int64_t npt = (nrows + nth - 1)/nth;                                        \
+                *first = (int64_t)ith * npt;                                                      \
+                *last  = MIN(*first + npt, nrows);                                                \
+                return true;                                                                      \
+            }                                                                                     \
+            return false;                                                                         \
+        } while (0)
+
+    if (ggml_is_quantized(src0->type)) {
+        // mirror ggml_compute_forward_dup_q dispatch
+        if (src0->type == dst->type && src0->nb[0] == ts && dst->nb[0] == ts) {
+            GGML_NUMA_WP_SAME_TYPE(); // delegated to dup_bytes
+        }
+        if (dst->type == GGML_TYPE_Q8_0 && src0->type == GGML_TYPE_Q8_0 && ggml_are_same_shape(dst, src0)) {
+            if (src0->nb[0] == sizeof(block_q8_0) && dst->nb[0] == sizeof(block_q8_0)) {
+                GGML_NUMA_WP_SAME_TYPE(); // delegated to dup_bytes
+            }
+            // transposed-Q8_0 repack: flat rows [first_row, last_row) of dst
+            *mode = GGML_NUMA_WR_ROWS;
+            const int64_t nrows = ggml_nrows(dst);
+            const int64_t npt = (nrows + nth - 1)/nth;
+            *first = (int64_t)ith * npt;
+            *last  = MIN(*first + npt, nrows);
+            return true;
+        }
+        if (dst->type == GGML_TYPE_F32) {
+            // quantized -> f32 dequant: flat rows, n_packed-granular blocks
+            const int n_packed = ggml_packed_rows(src0->type);
+            *mode = GGML_NUMA_WR_ROWS;
+            const int64_t nrows = ggml_nrows(dst);
+            const int64_t npt = n_packed*((nrows/n_packed + nth - 1)/nth);
+            *first = (int64_t)ith * npt;
+            *last  = MIN(*first + npt, nrows);
+            return true;
+        }
+        return false; // dup_q aborts on this combination anyway
+    }
+
+    if (src0->type == dst->type) {
+        GGML_NUMA_WP_SAME_TYPE();
+    }
+
+    // type-converting variants (dup_f16/dup_bf16/dup_f32): only the contiguous-dst paths are
+    // trackable, and only when src0 and dst have the same shape so that the dim-1 row ranges
+    // computed from src0->ne[1] coincide with the dst rows written
+    if (ggml_is_contiguous(dst) && ggml_are_same_shape(src0, dst)) {
+        *mode = GGML_NUMA_WR_DIM1;
+        const int64_t nr = src0->ne[1];
+        const int64_t dr = (nr + nth - 1)/nth;
+        *first = (int64_t)ith * dr;
+        *last  = MIN(*first + dr, nr);
+        return true;
+    }
+    return false;
+    #undef GGML_NUMA_WP_SAME_TYPE
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -14363,8 +14536,17 @@ static void ggml_compute_forward_dup(
         }
     }
 
-    // NUMA mirror: if this dup wrote a mirrored KV-cache view, fan the new rows out to each node copy
-    ggml_numa_replicate_kv_write(params, dst);
+    // NUMA mirror: if this dup wrote a mirrored KV-cache view, fan the bytes this thread wrote
+    // out to each node copy without an extra barrier (the per-node barrier in the compute loop
+    // orders them). Untrackable partitions fall back to barrier + full-range replication.
+    if (ggml_numa_mirror_active()) {
+        int mode = GGML_NUMA_WR_UNKNOWN;
+        int64_t first = 0, last = 0;
+        if (!ggml_dup_write_partition(dst, params->ith, params->nth, &mode, &first, &last)) {
+            mode = GGML_NUMA_WR_UNKNOWN;
+        }
+        ggml_numa_replicate_kv_write(params, dst, mode, first, last);
+    }
 }
 
 // ggml_compute_forward_add
