@@ -1169,6 +1169,7 @@ int main(int argc, char ** argv) {
             } },
             { "n_ctx",                       ctx_server.n_ctx },
             { "cors_proxy_enabled",          ctx_server.params_base.webui_mcp_proxy},
+            { "ui_agent",                    ctx_server.params_base.ui_agent },
 
         };
 

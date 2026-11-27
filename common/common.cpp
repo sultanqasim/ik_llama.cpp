@@ -3172,6 +3172,10 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         params.webui_mcp_proxy = true;
         return true;
     }
+    if (arg == "--ui-agent") {
+        params.ui_agent = true;
+        return true;
+    }
     if (arg == "--api-key") {
         CHECK_ARG
         params.api_keys.push_back(argv[i]);
@@ -4093,6 +4097,8 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
                                                             "- llamacpp: llamacpp webui \n"
                                                             "(default: auto)", });
     options.push_back({ "server",      "       --ui-mcp-proxy, --webui-mcp-proxy",          "experimental: whether to enable MCP CORS proxy - do not enable in untrusted environments (default: disabled)" });
+    options.push_back({ "server",      "       --ui-agent",                                 "enable agent mode in the llama.cpp web UI with nothing enabled on the server: the tools that run in the browser and MCP servers the browser reaches itself, no server tools and no MCP proxy (default: disabled)\n"
+                                                                                            "note: not needed with --ui-mcp-proxy, it enables agent mode in the llama.cpp web UI too" });
     options.push_back({ "server",      "       --api-key KEY",          "API key to use for authentication (default: none)" });
     options.push_back({ "server",      "       --api-key-file FNAME",   "path to file containing API keys (default: none)" });
     options.push_back({ "server",      "       --ssl-key-file FNAME",   "path to file a PEM-encoded SSL private key" });
