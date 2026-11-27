@@ -1002,6 +1002,10 @@ extern "C" {
     GGML_API void     ggml_numa_free(void * ptr, size_t size);
     // best-effort migrate an already-populated range onto a node (mbind + MPOL_MF_MOVE)
     GGML_API void     ggml_numa_bind(void * ptr, size_t size, int node);
+    // run a large memcpy on a thread team pinned to the given NUMA node (aggregate bandwidth, and
+    // destination pages are faulted by node-local threads). src == NULL zero-fills instead.
+    // Returns false when unsupported / not worth threading: caller must fall back to memcpy/memset.
+    GGML_API bool     ggml_numa_parallel_copy(void * dst, const void * src, size_t size, int node);
     // attach/detach per-node copies to a tensor. node_data must have ggml_numa_node_count() entries.
     GGML_API void     ggml_numa_tensor_set_mirror(struct ggml_tensor * tensor, void * const * node_data);
     GGML_API void     ggml_numa_tensor_clear_mirror(struct ggml_tensor * tensor);

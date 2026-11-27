@@ -5508,8 +5508,99 @@ void ggml_numa_bind(void * ptr, size_t size, int node) {
     memset(nodemask, 0, sizeof(nodemask));
     nodemask[node / bits] |= 1UL << (node % bits);
     ggml_sys_mbind((void *) aligned_start, len, MPOL_BIND, nodemask, GGML_NUMA_MAX_NODES + 1, MPOL_MF_MOVE);
+    // THP as well: cheaper migrations on the (rare) pages that still move, fewer TLB misses on the bulk load
+    madvise((void *) aligned_start, len, MADV_HUGEPAGE);
 #else
     UNUSED(ptr); UNUSED(size); UNUSED(node);
+#endif
+}
+
+//
+// Parallel, NUMA-placed bulk copy (see ggml.h)
+//
+
+#if defined(__gnu_linux__)
+struct ggml_numa_copy_chunk {
+    char *       dst;
+    const char * src; // NULL => zero-fill
+    size_t       first;
+    size_t       last;
+    int          cpu;
+};
+
+static void * ggml_numa_copy_chunk_worker(void * arg) {
+    struct ggml_numa_copy_chunk * c = (struct ggml_numa_copy_chunk *) arg;
+    if (c->cpu >= 0 && c->cpu < CPU_SETSIZE) {
+        cpu_set_t mask;
+        CPU_ZERO(&mask);
+        CPU_SET(c->cpu, &mask);
+        pthread_setaffinity_np(pthread_self(), sizeof(mask), &mask);
+    }
+    if (c->src) {
+        memcpy(c->dst + c->first, c->src + c->first, c->last - c->first);
+    } else {
+        memset(c->dst + c->first, 0, c->last - c->first);
+    }
+    return NULL;
+}
+#endif
+
+bool ggml_numa_parallel_copy(void * dst, const void * src, size_t size, int node) {
+#if defined(__gnu_linux__)
+    if (!dst || !ggml_is_numa() || node < 0 || node >= (int) g_state.numa.n_nodes) {
+        return false;
+    }
+    const size_t min_chunk = (size_t) 4 << 20; // below 4 MiB per chunk threading does not pay off
+    int n_chunks = (int) (size / min_chunk);
+    if (n_chunks > (int) g_state.numa.nodes[node].n_cpus) {
+        n_chunks = (int) g_state.numa.nodes[node].n_cpus;
+    }
+    if (n_chunks > 16) {
+        n_chunks = 16;
+    }
+    if (n_chunks <= 1) {
+        return false;
+    }
+
+    pthread_t * tids = (pthread_t *) malloc(n_chunks * sizeof(pthread_t));
+    struct ggml_numa_copy_chunk * chunks = (struct ggml_numa_copy_chunk *)
+        malloc(n_chunks * sizeof(struct ggml_numa_copy_chunk));
+    if (!tids || !chunks) {
+        free(tids); free(chunks);
+        return false;
+    }
+    const struct ggml_numa_node * n = &g_state.numa.nodes[node];
+    for (int i = 0; i < n_chunks; ++i) {
+        chunks[i].dst   = (char *) dst;
+        chunks[i].src   = (const char *) src;
+        chunks[i].first = size * (size_t) i / (size_t) n_chunks;
+        chunks[i].last  = size * (size_t) (i + 1) / (size_t) n_chunks;
+        chunks[i].cpu   = (int) n->cpus[i % n->n_cpus];
+    }
+
+    int created = 0;
+    for (int i = 0; i < n_chunks; ++i) {
+        if (pthread_create(&tids[i], NULL, ggml_numa_copy_chunk_worker, &chunks[i]) != 0) {
+            break;
+        }
+        ++created;
+    }
+    if (created < n_chunks) {
+        // run whatever did not get a thread here; the copy still completes, just less parallel
+        for (int i = created; i < n_chunks; ++i) {
+            ggml_numa_copy_chunk_worker(&chunks[i]);
+        }
+    }
+    for (int i = 0; i < created; ++i) {
+        pthread_join(tids[i], NULL);
+    }
+
+    free(tids);
+    free(chunks);
+    return true;
+#else
+    UNUSED(dst); UNUSED(src); UNUSED(size); UNUSED(node);
+    return false;
 #endif
 }
 

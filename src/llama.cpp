@@ -1830,6 +1830,12 @@ static bool llama_kv_cache_init(
                 LLAMA_LOG_ERROR("%s: failed to allocate buffer for kv cache\n", __func__);
                 return false;
             }
+            // NUMA mirror: bind the primary KV buffer to node 0 before the initializing clear
+            // first-touches it, so node 0's copy is node-0-local without a later page migration
+            if (ggml_numa_mirror_active() && (ggml_numa_get_mirror() & GGML_NUMA_MIRROR_KV) &&
+                    ggml_backend_buffer_is_host(buf)) {
+                ggml_numa_bind(ggml_backend_buffer_get_base(buf), ggml_backend_buffer_get_size(buf), 0);
+            }
             ggml_backend_buffer_clear(buf, 0);
             LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
             cache.bufs.push_back(buf);
@@ -5542,6 +5548,13 @@ static bool llm_load_tensors(
                     throw std::runtime_error("unable to allocate backend buffer");
                 }
                 model.bufs.push_back(buf);
+                // NUMA mirror: bind weight storage to node 0 before the loader first-touches it so the
+                // pages are placed node-0-local outright; this removes the need for the expensive
+                // MPOL_MF_MOVE migration of loaded pages in llama_mirror_model_weights()
+                if (ggml_numa_mirror_active() && (ggml_numa_get_mirror() & GGML_NUMA_MIRROR_WEIGHTS) &&
+                        ggml_backend_buffer_is_host(buf)) {
+                    ggml_numa_bind(ggml_backend_buffer_get_base(buf), ggml_backend_buffer_get_size(buf), 0);
+                }
                 if (use_mlock && ggml_backend_buffer_is_host(buf) && !ggml_backend_buffer_is_multi_buffer(buf)) {
                     model.mlock_bufs.emplace_back(new llama_mlock);
                     auto & mlock_buf = model.mlock_bufs.back();
@@ -9787,7 +9800,11 @@ static void llama_mirror_model_weights(const llama_model & model) {
         for (int n = 1; n < n_nodes; ++n) {
             void * p = ggml_numa_alloc(mb.size, n);
             if (!p) { ok = false; break; }
-            memcpy(p, base, mb.size);           // MPOL_BIND places these faulted pages on node n
+            // replicate on a team pinned to the destination node: aggregate bandwidth instead of a
+            // single-threaded memcpy, with the destination pages faulted by node-local threads
+            if (!ggml_numa_parallel_copy(p, base, mb.size, n)) {
+                memcpy(p, base, mb.size);           // MPOL_BIND places these faulted pages on node n
+            }
             mb.node_base[n] = p;
         }
         if (!ok) {
@@ -9887,7 +9904,10 @@ static void llama_mirror_kv_cache(struct llama_kv_cache & cache) {
             // fault the pages now (and place them node-locally) so this allocation actually counts
             // against MemAvailable; otherwise the weight-mirror RAM check can't see this reservation
             // and combined over-subscription would surface as a mid-decode SIGBUS instead of here.
-            memset(p, 0, mb.size);
+            // Parallel + node-pinned when possible (large caches make a serial memset costly).
+            if (!ggml_numa_parallel_copy(p, NULL, mb.size, n)) {
+                memset(p, 0, mb.size);
+            }
             mb.node_base[n] = p;
         }
         if (!ok) {
