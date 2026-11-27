@@ -44,8 +44,8 @@ static void llama_log_tee_callback(enum ggml_log_level level, const char * text,
 
 #include <nlohmann/json.hpp>
 #include "index.html.gz.hpp"
-#include "index_llamacpp.html.gz.hpp"
 #include "loading.html.hpp"
+#include "ui.h" // llama.cpp web UI (ui/apps/chat), copied from llama.cpp v1.1.0
 
 #include <atomic>
 #include <chrono>
@@ -698,7 +698,12 @@ int main(int argc, char ** argv) {
     // Middlewares
     //
 
-    auto middleware_validate_api_key = [&params](const httplib::Request & req, httplib::Response & res) {
+    // llama.cpp web UI (ui/apps/chat): asset paths from the embedded asset table
+    const auto is_frontend_asset = [](const std::string & path) {
+        return path.size() > 1 && llama_ui_find_asset(path.substr(1)) != nullptr;
+    };
+
+    auto middleware_validate_api_key = [&params, &is_frontend_asset](const httplib::Request & req, httplib::Response & res) {
         static const std::unordered_set<std::string> public_endpoints = {
             "/health",
             "/v1/health",
@@ -713,7 +718,8 @@ int main(int argc, char ** argv) {
         }
 
         // If path is public or is static file, skip validation
-        if (public_endpoints.find(req.path) != public_endpoints.end() || req.path == "/") {
+        if (public_endpoints.find(req.path) != public_endpoints.end() || req.path == "/"
+                || (params.webui == COMMON_WEBUI_LLAMACPP && is_frontend_asset(req.path))) {
             return true;
         }
 
@@ -750,9 +756,12 @@ int main(int argc, char ** argv) {
         return false;
     };
 
-    auto middleware_server_state = [&state](const httplib::Request& req, httplib::Response& res) {
+    auto middleware_server_state = [&state, &params, &is_frontend_asset](const httplib::Request& req, httplib::Response& res) {
         server_state current_state = state.load();
         if (current_state == SERVER_STATE_LOADING_MODEL) {
+            if (params.webui == COMMON_WEBUI_LLAMACPP && is_frontend_asset(req.path)) {
+                return true; // frontend asset, allow it to load and show "loading"
+            }
             auto tmp = string_split<std::string>(req.path, '.');
             if (req.path == "/" || tmp.back() == "html") {
                 res.set_content(reinterpret_cast<const char*>(loading_html), loading_html_len, "text/html; charset=utf-8");
@@ -2293,10 +2302,103 @@ int main(int argc, char ** argv) {
                     return 1;
                 }
             }
+            else if (params.webui == COMMON_WEBUI_LLAMACPP) {
+#if defined(LLAMA_UI_HAS_ASSETS)
+                // using embedded llama.cpp web UI assets (ui/apps/chat, copied from llama.cpp v1.1.0)
+                // the block below is adapted from tools/server/server-http.cpp in llama.cpp
+                static auto handle_gzip_header = [](const httplib::Request & req, httplib::Response & res) {
+                    if (!llama_ui_use_gzip()) {
+                        // no gzip build, skip
+                        return true;
+                    }
+                    if (req.get_header_value("Accept-Encoding").find("gzip") == std::string::npos) {
+                        res.status = 415; // unsupported media type
+                        res.set_content("Error: gzip is not supported by this browser", "text/plain");
+                        return false;
+                    } else {
+                        res.set_header("Content-Encoding", "gzip");
+                    }
+                    return true;
+                };
+
+                // Hashed assets never change under a given name, so they can be cached forever.
+                // `index.html` is the exception: its name is stable while its contents change on
+                // every build, and it is what names the hashed asset versions the UI loads.
+                static constexpr auto cache_immutable  = "public, max-age=31536000, immutable";
+                static constexpr auto cache_revalidate = "no-cache";
+
+                // Serves an asset with ETag/304 handling, under the given caching policy.
+                auto serve_asset_cached = [](const std::string & name, bool isolation, const char * cache_control) {
+                    return [name, isolation, cache_control](const httplib::Request & req, httplib::Response & res) {
+                        if (!handle_gzip_header(req, res)) {
+                            return true; // returns error message
+                        }
+                        const llama_ui_asset * a = llama_ui_find_asset(name);
+                        if (!a) { res.status = 404; return false; }
+                        res.set_header("ETag", a->etag);
+                        if (const std::string & inm = req.get_header_value("If-None-Match");
+                            !inm.empty() && (inm == a->etag || inm == std::string("W/") + a->etag)) {
+                            res.status = 304;
+                            return false;
+                        }
+                        if (isolation) {
+                            res.set_header("Cross-Origin-Embedder-Policy", "require-corp");
+                            res.set_header("Cross-Origin-Opener-Policy",   "same-origin");
+                        }
+                        res.set_header("Cache-Control", cache_control);
+                        res.set_content(reinterpret_cast<const char*>(a->data), a->size, a->type.c_str());
+                        return false;
+                    };
+                };
+
+                auto serve_asset_nocache = [](const std::string & name) {
+                    return [name](const httplib::Request & req, httplib::Response & res) {
+                        if (!handle_gzip_header(req, res)) {
+                            return true; // returns error message
+                        }
+                        const llama_ui_asset * a = llama_ui_find_asset(name);
+                        if (!a) {
+                            res.status = 404;
+                            return false;
+                        }
+                        res.set_header("Cache-Control", "no-cache");
+                        res.set_content(reinterpret_cast<const char*>(a->data), a->size, a->type.c_str());
+                        return false;
+                    };
+                };
+
+                // main index file -- revalidated, so a new build is picked up on the next load
+                svr->Get("/",           serve_asset_cached("index.html", true, cache_revalidate));
+                svr->Get("/index.html", serve_asset_cached("index.html", true, cache_revalidate));
+
+                // All remaining assets registered directly from the embedded asset table.
+                // PWA revalidation files (service workers, manifest, version.json) use no-cache;
+                // everything else is immutable.
+                static const std::unordered_set<std::string> no_cache_names = {
+                    "service-worker.js",
+                    "sw.js",
+                    "manifest.webmanifest",
+                    "_app/version.json",
+                    "build.json"
+                };
+
+                for (const auto & a : llama_ui_get_assets()) {
+                    if (a.name == "index.html") continue;  // served at "/" and "/index.html" above
+                    if (no_cache_names.count(a.name)) {
+                        SRV_DBG("serve nocache for %s\n", a.name.c_str());
+                        svr->Get("/" + a.name, serve_asset_nocache(a.name));
+                    } else {
+                        svr->Get("/" + a.name, serve_asset_cached(a.name, false, cache_immutable));
+                    }
+                }
+#else
+                LLAMA_LOG_WARN("%s", "llama.cpp web UI assets are not embedded; rebuild with -DLLAMA_USE_PREBUILT_UI=ON or -DLLAMA_BUILD_UI=ON, or use --webui none to disable the web UI\n");
+#endif
+            }
             else {
 
                 // using embedded static index.html
-                svr->Get("/", [params](const httplib::Request& req, httplib::Response& res) {
+                svr->Get("/", [](const httplib::Request& req, httplib::Response& res) {
                     if (req.get_header_value("Accept-Encoding").find("gzip") == std::string::npos) {
                         res.set_content("Error: gzip is not supported by this browser", "text/plain");
                     }
@@ -2304,22 +2406,35 @@ int main(int argc, char ** argv) {
                         res.set_header("Content-Encoding", "gzip");
                         // COEP and COOP headers, required by pyodide (python interpreter)
                         res.set_header("Cross-Origin-Embedder-Policy", "require-corp");
-                        res.set_header("Cross-Origin-Opener-Policy", "same-origin");
-                        if (params.webui == COMMON_WEBUI_AUTO) {
-                            res.set_content(reinterpret_cast<const char*>(index_html_gz), index_html_gz_len, "text/html; charset=utf-8");
-                        }
-                        else if (params.webui == COMMON_WEBUI_LLAMACPP) {
-                            res.set_content(reinterpret_cast<const char*>(index_llamacpp_html_gz), index_llamacpp_html_gz_len, "text/html; charset=utf-8");
-                        }
-                        else {
-                            res.set_content(reinterpret_cast<const char*>(index_html_gz), index_html_gz_len, "text/html; charset=utf-8");
-                        }
+                        res.set_header("Cross-Origin-Opener-Policy",   "same-origin");
+                        res.set_content(reinterpret_cast<const char*>(index_html_gz), index_html_gz_len, "text/html; charset=utf-8");
                     }
                     return false;
                     });
             }
         }
     }
+
+    // a browser that used the built-in UI keeps its service worker, so it shows the old UI even after the UI is replaced or disabled
+    // answer the worker's update check with a worker that removes itself; a worker file in public_path is served first
+    // sw.js is the worker path of older UI builds, service-worker.js the current one
+    if (params.webui != COMMON_WEBUI_LLAMACPP || !params.public_path.empty()) {
+        const auto serve_sw_remove = [](const httplib::Request &, httplib::Response & res) {
+            static constexpr const char * sw_remove_js = R"(
+self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('activate', (e) => e.waitUntil((async () => {
+    await self.registration.unregister();
+    for (const key of await caches.keys()) await caches.delete(key);
+    for (const c of await self.clients.matchAll({ type: "window" })) c.navigate(c.url);
+})()));
+)";
+            res.set_header("Cache-Control", "no-cache");
+            res.set_content(sw_remove_js, "application/javascript");
+        };
+        svr->Get("/sw.js", serve_sw_remove);
+        svr->Get("/service-worker.js", serve_sw_remove);
+    }
+
     // register API routes
     svr->Get ("/health",              handle_health);
     svr->Get ("/metrics",             handle_metrics);

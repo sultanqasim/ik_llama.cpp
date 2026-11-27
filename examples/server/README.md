@@ -377,6 +377,32 @@ NOTE: if you are using the vite dev server, you can change the API base URL to l
 localStorage.setItem('base', 'http://localhost:8080')
 ```
 
+### llama.cpp web UI (`--webui llamacpp`)
+
+In addition to the built-in web UI above, the server can serve the `llama.cpp` web UI
+(Llama Chat), served at `/` when running with `--webui llamacpp`.
+
+The UI sources are a copy of the `ui/` directory from the upstream `llama.cpp` repository
+(release `v1.1.0`) and live at the root of this repository in [`/ui`](/ui). Assets are
+embedded into `llama-server` at build time:
+
+- by default, prebuilt assets are downloaded from the `ggml-org/llama-ui` Hugging Face
+  bucket. The download is pinned to the `llama.cpp` release the sources were copied from
+  (see `HF_UI_VERSION` in the root `CMakeLists.txt`), so the embedded UI always matches
+  the copied sources.
+- or, with Node.js installed, build from source instead:
+
+  ```sh
+  cmake -B build -DLLAMA_BUILD_UI=ON
+  cmake --build build -t llama-server
+  ```
+
+- or, to build the UI manually and have it picked up automatically, place a built
+  `index.html` (etc.) under `ui/apps/chat/dist`.
+
+If neither prebuilt assets nor a build is available, the server is built without the
+embedded UI (use `--webui none` or `--path` in that case).
+
 ## Quick Start
 
 To get started right away, run the following command, making sure to use the correct path for the model you have:
