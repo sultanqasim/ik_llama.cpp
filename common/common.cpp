@@ -701,13 +701,10 @@ common_webui common_webui_from_name(const std::string& format) {
     if (format == "none") {
         return COMMON_WEBUI_NONE;
     }
-    else if (format == "auto") {
-        return COMMON_WEBUI_AUTO;
-    }
     else if (format == "llamacpp") {
         return COMMON_WEBUI_LLAMACPP;
     }
-    else {
+    else { // "auto" and unknown names: the default webui
         return COMMON_WEBUI_AUTO;
     }
 }
@@ -3815,8 +3812,8 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "server",        "       --webui NAME",
                                                              "controls which webui to server:\n"
                                                             "- none: disable webui\n"
-                                                            "- auto: default webui \n"
-                                                            "- llamacpp: llamacpp webui \n"
+                                                            "- auto: default webui (llamacpp) \n"
+                                                            "- llamacpp: llama.cpp webui \n"
                                                             "(default: auto)", });
     options.push_back({ "server",      "       --ui-mcp-proxy, --webui-mcp-proxy",          "experimental: whether to enable MCP CORS proxy - do not enable in untrusted environments (default: disabled)" });
     options.push_back({ "server",      "       --ui-agent",                                 "enable agent mode in the llama.cpp web UI with nothing enabled on the server: the tools that run in the browser and MCP servers the browser reaches itself, no server tools and no MCP proxy (default: disabled)\n"
