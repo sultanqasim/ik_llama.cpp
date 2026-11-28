@@ -297,6 +297,8 @@ struct server_context {
 
     server_slot* get_slot_by_id(int id);
 
+    server_slot* get_slot_by_cmpl_id(const std::string & cmpl_id);
+
     float calculate_slot_f_keep(const server_slot& slot, llama_context* ctx, const server_tokens& a, const server_tokens& b);
 
     std::pair<common_prefix, float> calculate_slot_similarity(const server_slot& slot, llama_context* ctx, const server_tokens& a, const server_tokens& b);

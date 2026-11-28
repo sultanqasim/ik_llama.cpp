@@ -133,7 +133,7 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, co
     }
 
     // reasoning budget sampler (skip when budget is unlimited unless a lazy grammar is active, which needs rbudget for thinking-block suppression)
-    if (!params.reasoning_budget_start.empty() && !params.reasoning_budget_end.empty() && (params.grammar_lazy || params.reasoning_budget_tokens >= 0)) {
+    if (!params.reasoning_budget_start.empty() && !params.reasoning_budget_end.empty() && (params.grammar_lazy || params.reasoning_budget_tokens >= 0 || params.reasoning_control)) {
         result->rbudget = common_reasoning_budget_init(
             vocab,
             params.reasoning_budget_start,
@@ -756,6 +756,13 @@ void common_sampler_accept(
 
         common_expiring_logit_bias_accept(ctx_sampling, ctx_main);
     }
+}
+
+bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl) {
+    if (!gsmpl || !gsmpl->rbudget) {
+        return false;
+    }
+    return common_reasoning_budget_force(gsmpl->rbudget);
 }
 
 llama_token_data_array * common_sampler_get_candidates(struct common_sampler * gsmpl, bool do_sort) {

@@ -37,6 +37,12 @@ enum server_task_type {
     SERVER_TASK_TYPE_LOAD_CONTROL_VECTOR,
     SERVER_TASK_TYPE_UNLOAD_CONTROL_VECTOR,
     SERVER_TASK_TYPE_SET_CONTROL_VECTOR,
+    SERVER_TASK_TYPE_CONTROL,
+};
+
+enum server_control_action {
+    SERVER_CONTROL_ACTION_NONE,
+    SERVER_CONTROL_ACTION_REASONING_END,
 };
 
 enum oaicompat_type {
@@ -107,6 +113,10 @@ struct server_task {
         std::vector<llama_token> labels; // logits of these tokens, at the last prompt token
     };
     decision decision;
+
+    // used by SERVER_TASK_TYPE_CONTROL
+    server_control_action control_action = SERVER_CONTROL_ACTION_NONE;
+    std::string           control_cmpl_id; // id of the chat completion to control
 
     server_task() = default;
     server_task(server_task_type type) : type(type) {}
@@ -357,6 +367,19 @@ struct server_task_result_embd : server_task_result {
             {"embedding",        embedding[0]},
             {"tokens_evaluated", n_tokens},
         };
+    }
+};
+
+struct server_task_result_control : server_task_result {
+    bool success = false;
+    std::string message;
+
+    virtual json to_json() override {
+        json res = { {"success", success} };
+        if (!message.empty()) {
+            res["message"] = message;
+        }
+        return res;
     }
 };
 

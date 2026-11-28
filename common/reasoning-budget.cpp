@@ -243,3 +243,24 @@ common_reasoning_budget_state common_reasoning_budget_get_state(const common_rea
     }
     return ((const common_reasoning_budget_ctx *)smpl)->state;
 }
+
+bool common_reasoning_budget_force(struct common_reasoning_budget_ctx * smpl) {
+    if (!smpl) {
+        return false;
+    }
+
+    auto * ctx = (common_reasoning_budget_ctx *)smpl;
+
+    // only a sampler that is actively counting down the budget may be forced;
+    // any other state (idle, already forcing/waiting, or done) is left untouched
+    if (ctx->state != REASONING_BUDGET_COUNTING) {
+        return false;
+    }
+
+    ctx->state = REASONING_BUDGET_FORCING;
+    ctx->force_pos = 0;
+    ctx->end_matcher.reset();
+    LOG_DBG("%s", "reasoning-budget: forced into forcing state (manual transition)\n");
+
+    return true;
+}
