@@ -136,6 +136,8 @@ struct server_task {
 };
 
 struct result_timings {
+    int32_t cache_n = 0;
+
     int32_t prompt_n = -1;
     double prompt_ms;
     double prompt_per_token_ms;
