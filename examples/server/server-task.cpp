@@ -3,6 +3,8 @@
 
 json result_timings::to_json() const {
     json base = {
+        {"cache_n",                cache_n},
+
         {"prompt_n",               prompt_n},
         {"prompt_ms",              prompt_ms},
         {"prompt_per_token_ms",    prompt_per_token_ms},

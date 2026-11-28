@@ -723,6 +723,8 @@ void server_slot::release() {
 
 json server_slot::get_formatted_timings() const {
     json timings = json{
+        {"cache_n",                n_prompt_tokens_cache},
+
         {"prompt_n",               n_prompt_tokens_processed},
         {"prompt_ms",              t_prompt_processing},
         {"prompt_per_token_ms",    t_prompt_processing / n_prompt_tokens_processed},
@@ -761,6 +763,7 @@ json server_slot::get_formatted_timings() const {
 
 result_timings server_slot::get_timings() const {
     result_timings timings;
+    timings.cache_n = n_prompt_tokens_cache;
     timings.prompt_n = n_prompt_tokens_processed;
     timings.prompt_ms = t_prompt_processing;
     timings.prompt_per_token_ms = t_prompt_processing / n_prompt_tokens_processed;
