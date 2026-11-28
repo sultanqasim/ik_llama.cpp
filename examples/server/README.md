@@ -732,6 +732,29 @@ curl http://localhost:8080/v1/chat/completions \
 
 **See our [Function calling](../../docs/function-calling.md) docs** for more details, supported native tool call styles (generic tool call style is used as fallback) / examples of use.
 
+*Reasoning budget and runtime reasoning control*
+
+In addition to the standard OAI fields, `/v1/chat/completions` accepts:
+
+- `thinking_budget_tokens` (alias: `reasoning_budget_tokens`): token budget for the thinking block, overriding the server default (`--reasoning-budget`). `-1` is unrestricted, `0` ends thinking immediately, `N > 0` allows N thinking tokens. Has an effect only if the chat template supports thinking.
+- `reasoning_budget_message`: message injected before the end-of-thinking tag when the budget is exhausted, overriding the server default (`--reasoning-budget-message`).
+- `reasoning_control`: boolean, defaults to `false`. When `true` (and the chat template supports thinking), the reasoning budget sampler is armed even with an unlimited budget, so the running completion can be ended early via the control endpoint below. This is what the Web UI's "fast forward / skip reasoning" button uses.
+
+### POST `/v1/chat/completions/control`: Control a running chat completion in real time
+
+Currently the only supported action is `reasoning_end`, which force-ends the active reasoning block of a running completion (the model is made to emit the budget message, if any, followed by the end-of-thinking tag) and jumps to the answer. The completion is targeted by its `id` (the `id` value streamed back in the SSE chunks), which avoids racing against slot reuse. The completion must have been created with `reasoning_control: true`.
+
+```shell
+curl http://localhost:8080/v1/chat/completions/control \
+-H "Content-Type: application/json" \
+-d '{
+  "action": "reasoning_end",
+  "id": "chatcmpl-xxxxxxxx"
+}'
+```
+
+Response: `{"success": true}` on success, otherwise `{"success": false, "message": "..."}`.
+
 ### POST `/v1/responses`: OpenAI-compatible Responses API
 
 *Options:*

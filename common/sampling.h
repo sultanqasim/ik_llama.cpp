@@ -191,6 +191,7 @@ typedef struct common_params_sampling {
     std::vector<llama_token> reasoning_budget_start;           // start tag token sequence
     std::vector<llama_token> reasoning_budget_end;             // end tag token sequence
     std::vector<llama_token> reasoning_budget_forced;          // forced sequence (message + end tag)
+    bool                     reasoning_control = false;        // create the budget sampler on demand so reasoning can be ended at runtime
 
 
     std::vector<llama_token> penalty_prompt_tokens;
@@ -384,6 +385,10 @@ void common_sampler_accept(
         struct llama_context * ctx_main,
         llama_token id,
         bool is_generated);
+
+// Manually end the current reasoning block of the reasoning budget sampler
+// (forces the budget message + end tag). Returns true if the transition occurred.
+bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl);
 
 // returns at least 1 token, up to draft.size()
 // access the internal list of current candidate tokens

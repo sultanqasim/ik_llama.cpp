@@ -1487,6 +1487,46 @@ int main(int argc, char ** argv) {
             OAICOMPAT_TYPE_CHAT);
     };
 
+    // Control a running chat completion in real time. Currently the only supported
+    // action is "reasoning_end": it force-ends the active reasoning block of the
+    // completion targeted by its id (the "id" streamed back in SSE chunks), making
+    // the model skip the rest of its thinking and jump to the answer.
+    const auto handle_chat_completions_control = [&ctx_server](const httplib::Request & req, httplib::Response & res) {
+        json body;
+        try {
+            body = json::parse(req.body);
+        } catch (const std::exception & e) {
+            res_err(res, format_error_response(std::string("failed to parse request body: ") + e.what(), ERROR_TYPE_INVALID_REQUEST));
+            return;
+        }
+
+        const std::string cmpl_id = json_value(body, "id", std::string());
+        const std::string action  = json_value(body, "action", std::string());
+        if (cmpl_id.empty()) {
+            res_err(res, format_error_response("missing completion id", ERROR_TYPE_INVALID_REQUEST));
+            return;
+        }
+        if (action != "reasoning_end") {
+            res_err(res, format_error_response("unknown control action", ERROR_TYPE_INVALID_REQUEST));
+            return;
+        }
+
+        server_task task(SERVER_TASK_TYPE_CONTROL);
+        task.id = ctx_server.queue_tasks.get_new_id();
+        task.control_cmpl_id = cmpl_id;
+        task.control_action  = SERVER_CONTROL_ACTION_REASONING_END;
+
+        const int id_task = task.id;
+        ctx_server.queue_results.add_waiting_task_id(id_task);
+        ctx_server.queue_tasks.post(std::move(task));
+
+        server_task_result result = ctx_server.queue_results.recv(id_task);
+        ctx_server.queue_results.remove_waiting_task_id(id_task);
+
+        res.set_content(result.data.dump(), "application/json; charset=utf-8");
+        res.status = result.error ? 400 : 200;
+    };
+
     const auto handle_responses = [&ctx_server, &handle_completions_impl](const httplib::Request & req, httplib::Response & res) {
         log_prompt(ctx_server.params_base, json::parse(req.body));
         auto body = json::parse(req.body);
@@ -2415,6 +2455,8 @@ self.addEventListener('activate', (e) => e.waitUntil((async () => {
     svr->Post("/v1/completions",     handle_completions_oai);
     svr->Post("/chat/completions",    handle_chat_completions);
     svr->Post("/v1/chat/completions", handle_chat_completions);
+    svr->Post("/chat/completions/control",         handle_chat_completions_control);
+    svr->Post("/v1/chat/completions/control",      handle_chat_completions_control);
     svr->Post("/v1/responses",        handle_responses);
     svr->Post("/responses",           handle_responses);
     svr->Post("/v1/messages",         handle_anthropic_messages);

@@ -41,3 +41,7 @@ struct common_reasoning_budget_ctx * common_reasoning_budget_init(
     common_reasoning_budget_state    initial_state = REASONING_BUDGET_IDLE);
 
 common_reasoning_budget_state common_reasoning_budget_get_state(const common_reasoning_budget_ctx * smpl);
+
+// Manually transition the reasoning budget sampler into the FORCING state.
+// Returns true if the transition occurred.
+bool common_reasoning_budget_force(struct common_reasoning_budget_ctx * smpl);

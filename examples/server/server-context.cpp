@@ -1015,6 +1015,20 @@ server_slot* server_context::get_slot_by_id(int id) {
     return nullptr;
 }
 
+server_slot* server_context::get_slot_by_cmpl_id(const std::string & cmpl_id) {
+    if (cmpl_id.empty()) {
+        return nullptr;
+    }
+
+    for (server_slot& slot : slots) {
+        if (slot.is_processing() && slot.params.oaicompat_cmpl_id == cmpl_id) {
+            return &slot;
+        }
+    }
+
+    return nullptr;
+}
+
 float server_context::calculate_slot_f_keep(const server_slot & slot, llama_context * ctx,const server_tokens & a, const server_tokens & b) {
     float f_keep = 0.0f;
     if (!a.empty()) {
@@ -1642,6 +1656,11 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
         const auto end_tag = json_value(data, "reasoning_budget_end_tag", std::string());
         const auto message = json_value(data, "reasoning_budget_message", std::string());
         slot.sparams.reasoning_budget_tokens = budget;
+        // arms the budget sampler (even with an unlimited budget) so reasoning can be
+        // ended at runtime via the /v1/chat/completions/control endpoint; it only makes
+        // sense when the chat template provides thinking start/end tags
+        slot.sparams.reasoning_control = !start_tag.empty() && !end_tag.empty()
+            && json_value(data, "reasoning_control", false);
 
         if (!start_tag.empty()) {
             slot.sparams.reasoning_budget_start = common_tokenize(vocab, start_tag, false, true);
@@ -3140,6 +3159,40 @@ void server_context::process_single_task(server_task&& task) {
                 break;
             }
         }
+    } break;
+    case SERVER_TASK_TYPE_CONTROL:
+    {
+        auto res = std::make_unique<server_task_result_control>();
+        res->id = task.id;
+        res->id_multi = task.id_multi;
+        res->error = false;
+
+        server_slot* slot = get_slot_by_cmpl_id(task.control_cmpl_id);
+        if (slot == nullptr) {
+            SRV_WRN("control %d on unknown completion id=%s, no live slot\n",
+                    (int) task.control_action, task.control_cmpl_id.c_str());
+            res->success = false;
+            res->message = "no active completion for this id";
+            queue_results.send(std::move(res));
+            break;
+        }
+
+        if (task.control_action == SERVER_CONTROL_ACTION_REASONING_END) {
+            // the budget sampler only exists when reasoning control was armed
+            if (!slot->sparams.reasoning_control) {
+                res->success = false;
+                res->message = "reasoning control not enabled for this completion";
+                queue_results.send(std::move(res));
+                break;
+            }
+            // act on the live slot mid generation, never defer
+            common_sampler_reasoning_budget_force(slot->ctx_sampling);
+            res->success = true;
+        } else {
+            res->success = false;
+            res->message = "unsupported control action";
+        }
+        queue_results.send(std::move(res));
     } break;
     case SERVER_TASK_TYPE_NEXT_RESPONSE:
     {
