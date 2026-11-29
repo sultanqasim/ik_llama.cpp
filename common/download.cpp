@@ -440,7 +440,9 @@ void common_download_files(const std::vector<common_download_file_task> & tasks,
     for (const auto & task : tasks) {
         futures.push_back(std::async(std::launch::async,
             [&task, &bearer_token, skip_etag]() {
-                return common_download_file_single(task.url, task.local_path, bearer_token, skip_etag,
+                // restrict the HF token to the model endpoint host
+                const std::string token = common_hf_token_for_url(bearer_token, task.url);
+                return common_download_file_single(task.url, task.local_path, token, skip_etag,
                                                    task.lock_path, task.alt_path);
             }
         ));
@@ -700,6 +702,25 @@ std::pair<std::string, std::string> common_download_split_repo_tag(const std::st
         throw std::invalid_argument("invalid HF repo format, expected <user>/<model>[:quant]");
     }
     return {hf_repo, tag};
+}
+
+std::string common_hf_token_for_url(const std::string & token, const std::string & url) {
+    if (token.empty()) {
+        return token;
+    }
+    try {
+        const auto hf    = common_http_parse_url(common_get_model_endpoint());
+        const auto parts = common_http_parse_url(url);
+
+        if (parts.scheme == hf.scheme &&
+            parts.host   == hf.host &&
+            parts.port   == hf.port) {
+            return token;
+        }
+    } catch (const std::exception &) {
+    }
+    // the URL is not served by the model endpoint: do not send the token
+    return {};
 }
 
 common_hf_download_result common_download_hf_model(
