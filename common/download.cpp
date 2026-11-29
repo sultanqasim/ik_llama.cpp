@@ -1,6 +1,7 @@
 #include "download.h"
 
 #include "common.h"
+#include "file-lock.h"
 #include "hf-cache.h"
 
 #include <nlohmann/json.hpp>
@@ -56,6 +57,18 @@ static std::string read_etag(const std::string & path) {
 
 static bool is_http_status_ok(int status) {
     return status >= 200 && status < 400;
+}
+
+// file name from url, without the query string
+static std::string url_get_filename(const std::string & url) {
+    std::string filename = url;
+    if (auto pos = filename.rfind('/'); pos != std::string::npos) {
+        filename = filename.substr(pos + 1);
+    }
+    if (auto pos = filename.find('?'); pos != std::string::npos) {
+        filename = filename.substr(0, pos);
+    }
+    return filename;
 }
 
 static bool common_is_tty(FILE * file) {
@@ -239,15 +252,59 @@ static int common_download_file_single_online(const std::string & url,
                                               const std::string & path,
                                               const std::string & bearer_token,
                                               bool skip_etag,
-                                              ProgressBar * progress) {
+                                              ProgressBar * progress,
+                                              const std::string & lock_path,
+                                              const std::string & alt_path) {
     static const int max_attempts        = 3;
     static const int retry_delay_seconds = 2;
 
-    const bool file_exists = std::filesystem::exists(std::filesystem::u8path(path));
+    const std::string path_temporary = path + ".downloadInProgress";
+    const std::string path_lock = lock_path.empty() ? path + ".lock" : lock_path;
+
+    if (progress) {
+        progress->on_start(url);
+    }
+
+    // every exit goes through finish(), so the lock is always released before
+    // the caller may finalize the file under it
+    common_file_lock lock(path_lock);
+    auto finish = [&](int status) {
+        lock.close();
+        if (progress) {
+            progress->on_done();
+        }
+        return status;
+    };
+
+    // alt_path is the HF snapshot: the blob may have been moved there when symlinks are unavailable
+    auto cache_hit = [&] {
+        return std::filesystem::exists(std::filesystem::u8path(path)) ||
+               (!alt_path.empty() && std::filesystem::exists(std::filesystem::u8path(alt_path)));
+    };
+
+    if (skip_etag && cache_hit()) {
+        LOG_DBG("%s: using cached file: %s\n", __func__, path.c_str());
+        return finish(304); // 304 Not Modified - fake cached response
+    }
+
+    // take the lock before touching the cache, so two processes cannot race on the same file
+    bool waited = false;
+    if (!lock.acquire([&] {
+            if (!waited) {
+                LOG_INF("%s: file '%s' is being downloaded by another process, waiting...\n", __func__, url_get_filename(url).c_str());
+                waited = true;
+            }
+            return true;
+        })) {
+        return finish(-1);
+    }
+
+    // under the lock: another process may have finished while we waited
+    bool file_exists = cache_hit();
 
     if (file_exists && skip_etag) {
         LOG_DBG("%s: using cached file: %s\n", __func__, path.c_str());
-        return 304; // 304 Not Modified - fake cached response
+        return finish(304); // 304 Not Modified - fake cached response
     }
 
     auto [cli, parts] = common_http_client(url);
@@ -273,9 +330,9 @@ static int common_download_file_single_online(const std::string & url,
         LOG_DBG("%s: HEAD failed, status: %d\n", __func__, head ? head->status : -1);
         if (file_exists) {
             LOG_DBG("%s: using cached file (HEAD failed): %s\n", __func__, path.c_str());
-            return 304; // 304 Not Modified - fake cached response
+            return finish(304); // 304 Not Modified - fake cached response
         }
-        return head ? head->status : -1;
+        return finish(head ? head->status : -1);
     }
 
     std::string etag;
@@ -301,16 +358,16 @@ static int common_download_file_single_online(const std::string & url,
     if (file_exists) {
         if (etag.empty()) {
             LOG_DBG("%s: using cached file (no server etag): %s\n", __func__, path.c_str());
-            return 304; // 304 Not Modified - fake cached response
+            return finish(304); // 304 Not Modified - fake cached response
         }
         if (!last_etag.empty() && last_etag == etag) {
             LOG_DBG("%s: using cached file (same etag): %s\n", __func__, path.c_str());
-            return 304; // 304 Not Modified - fake cached response
+            return finish(304); // 304 Not Modified - fake cached response
         }
         // pass this point, the file exists but is different from the server version, so we need to redownload it
         if (remove(path.c_str()) != 0) {
             LOG_ERR("%s: unable to delete file: %s\n", __func__, path.c_str());
-            return -1;
+            return finish(-1);
         }
     }
 
@@ -320,12 +377,7 @@ static int common_download_file_single_online(const std::string & url,
     }
 
     bool success = false;
-    const std::string path_temporary = path + ".downloadInProgress";
     int delay = retry_delay_seconds;
-
-    if (progress) {
-        progress->on_start(url, total);
-    }
 
     for (int i = 0; i < max_attempts; ++i) {
         if (i) {
@@ -364,39 +416,39 @@ static int common_download_file_single_online(const std::string & url,
         }
     }
 
-    if (progress) {
-        progress->on_done();
-    }
+    // a stopped download keeps path_temporary, so the next attempt resumes from it
     if (!success) {
         LOG_ERR("%s: download failed after %d attempts\n", __func__, max_attempts);
-        return -1; // max attempts reached
     }
 
-    return head->status;
+    return finish(success ? head->status : -1);
 }
 
 int common_download_file_single(const std::string & url,
                                 const std::string & path,
                                 const std::string & bearer_token,
-                                bool skip_etag) {
+                                bool skip_etag,
+                                const std::string & lock_path,
+                                const std::string & alt_path) {
     ProgressBar tty_cb;
-    return common_download_file_single_online(url, path, bearer_token, skip_etag, &tty_cb);
+    return common_download_file_single_online(url, path, bearer_token, skip_etag, &tty_cb, lock_path, alt_path);
 }
 
-void common_download_files(const std::vector<std::pair<std::string, std::string>> & url_paths,
+void common_download_files(const std::vector<common_download_file_task> & tasks,
                            const std::string & bearer_token,
                            bool skip_etag) {
     std::vector<std::future<int>> futures;
-    for (const auto & task : url_paths) {
+    for (const auto & task : tasks) {
         futures.push_back(std::async(std::launch::async,
             [&task, &bearer_token, skip_etag]() {
-                return common_download_file_single(task.first, task.second, bearer_token, skip_etag);
+                return common_download_file_single(task.url, task.local_path, bearer_token, skip_etag,
+                                                   task.lock_path, task.alt_path);
             }
         ));
     }
 
     for (size_t i = 0; i < futures.size(); ++i) {
-        std::string url = url_paths[i].first;
+        std::string url = tasks[i].url;
         int status = futures[i].get();
         if (!is_http_status_ok(status)) {
             throw std::runtime_error(string_format("Download '%s' failed with status code: %d", url.c_str(), status));
@@ -731,13 +783,13 @@ common_hf_download_result common_download_hf_model(
     const bool skip_model = sidecar_overrides_model && sidecar_found;
 
     // download the files as needed (cached files are skipped)
-    std::vector<std::pair<std::string, std::string>> url_paths;
+    std::vector<common_download_file_task> tasks;
     std::unordered_set<std::string> seen;
     auto add_task = [&](const hf_cache::hf_file & f) {
         if (f.local_path.empty() || !seen.insert(f.local_path).second) {
             return;
         }
-        url_paths.emplace_back(f.url, f.local_path);
+        tasks.emplace_back(f);
     };
     if (!skip_model) {
         for (const auto & f : model_files) {
@@ -757,7 +809,7 @@ common_hf_download_result common_download_hf_model(
         add_task(dspark);
     }
 
-    common_download_files(url_paths, hf_token, /*skip_etag=*/true);
+    common_download_files(tasks, hf_token, /*skip_etag=*/true);
 
     // finalize: link or move the blobs into the snapshots dir, use as model path
     if (!skip_model) {
