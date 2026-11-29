@@ -17,13 +17,30 @@ std::pair<std::string, std::string> common_download_split_repo_tag(const std::st
 // download single file from url to local path
 // returns status code or -1 on error
 // skip_etag: if true, don't read/write .etag files (for HF cache where filename is the hash)
+// lock_path: lock file used to serialize downloads of the same file; when empty, "<path>.lock" is used
+// alt_path: additional path treated as present in cache (see cache_hit in download.cpp)
 int common_download_file_single(const std::string & url,
                                 const std::string & path,
                                 const std::string & bearer_token = "",
-                                bool skip_etag = false);
+                                bool skip_etag = false,
+                                const std::string & lock_path = "",
+                                const std::string & alt_path = "");
 
-// download the given <url, local_path> files in parallel, throws on failure
-void common_download_files(const std::vector<std::pair<std::string, std::string>> & url_paths,
+// a single file to download, typically resolved from a hf_cache::hf_file
+struct common_download_file_task {
+    std::string url;
+    std::string local_path;
+    std::string lock_path; // empty => "<path>.lock"
+    std::string alt_path;  // HF snapshot path, also treated as cached (the blob may be moved there)
+
+    common_download_file_task() = default;
+    explicit common_download_file_task(const hf_cache::hf_file & f)
+        : url(f.url), local_path(f.local_path),
+          lock_path(hf_cache::get_lock_path(f.repo_id, f.oid)), alt_path(f.final_path) {}
+};
+
+// download the given files in parallel, throws on failure
+void common_download_files(const std::vector<common_download_file_task> & tasks,
                            const std::string & bearer_token = "",
                            bool skip_etag = true);
 
