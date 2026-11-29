@@ -731,10 +731,7 @@ bool fs_create_directory_with_parents(const std::string & path);
 std::string fs_get_cache_directory();
 std::string fs_get_cache_file(const std::string & filename);
 
-// returns the path as a UTF-8 string, preserving its separators
-std::string fs_path_to_utf8(const std::filesystem::path & path);
-
-// write data to file atomically (write to <path>.tmp, then rename)
+// write data to file atomically (write to a unique .<id>.tmp file, then rename)
 void fs_write_atomic(const std::filesystem::path & path, const std::string & data);
 
 //
