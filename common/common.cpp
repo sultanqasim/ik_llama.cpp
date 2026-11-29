@@ -4454,10 +4454,9 @@ void fs_write_atomic(const std::filesystem::path & path, const std::string & dat
     }
 }
 
-// reads a path from the environment, an unset variable gives an empty path
-std::filesystem::path common_get_path_from_env(const std::string & name) {
+std::string common_get_env(const std::string & name) {
     const char * value = std::getenv(name.c_str());
-    return value ? std::filesystem::path(value) : std::filesystem::path();
+    return value ? std::string(value) : std::string();
 }
 
 std::string common_get_model_endpoint() {

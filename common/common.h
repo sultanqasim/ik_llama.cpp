@@ -738,8 +738,8 @@ void fs_write_atomic(const std::filesystem::path & path, const std::string & dat
 // Environment utils
 //
 
-// reads a path from the environment, an unset variable gives an empty path
-std::filesystem::path common_get_path_from_env(const std::string & name);
+// reads an environment variable, an unset variable gives an empty string
+std::string common_get_env(const std::string & name);
 
 //
 // Model endpoint utils
