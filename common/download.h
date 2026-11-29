@@ -14,6 +14,11 @@
 // tag is optional and can be empty
 std::pair<std::string, std::string> common_download_split_repo_tag(const std::string & hf_repo_with_tag);
 
+// returns the token only if url is served by the model endpoint (see
+// common_get_model_endpoint): HF credentials must not leak to other hosts.
+// an empty token stays empty
+std::string common_hf_token_for_url(const std::string & token, const std::string & url);
+
 // download single file from url to local path
 // returns status code or -1 on error
 // skip_etag: if true, don't read/write .etag files (for HF cache where filename is the hash)

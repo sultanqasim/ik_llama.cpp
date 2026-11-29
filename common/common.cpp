@@ -5272,10 +5272,13 @@ static bool llama_download_file(const std::string & url, const std::string & pat
     curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl.get(), CURLOPT_FOLLOWLOCATION, 1L);
 
-    // Check if hf-token or bearer-token was specified
-    if (!hf_token.empty()) {
+    // Check if hf-token or bearer-token was specified.
+    // Restrict the token to the model endpoint host (ported from llama.cpp):
+    // HF credentials must not leak to an arbitrary --model-url host.
+    const std::string bearer_token = common_hf_token_for_url(hf_token, url);
+    if (!bearer_token.empty()) {
       std::string auth_header = "Authorization: Bearer ";
-      auth_header += hf_token.c_str();
+      auth_header += bearer_token.c_str();
       struct curl_slist *http_headers = NULL;
       http_headers = curl_slist_append(http_headers, auth_header.c_str());
       curl_easy_setopt(curl.get(), CURLOPT_HTTPHEADER, http_headers);
